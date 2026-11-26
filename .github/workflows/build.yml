@@ -1,0 +1,86 @@
+name: Build Eagleknife Menu
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build unzip
+
+      - name: Unpack ZIP and resolve NDK / CMake paths
+        id: paths
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK}}"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "Android NDK not found in runner environment"
+            exit 1
+          fi
+          echo "ndk=$NDK_PATH" >> "$GITHUB_OUTPUT"
+
+          ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)"
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found archive: $ZIP_FILE"
+            rm -rf _unpacked
+            mkdir -p _unpacked
+            unzip -q -o "$ZIP_FILE" -d _unpacked
+            SRC_CMAKE="$(find _unpacked -maxdepth 4 -not -path '*/__MACOSX/*' -name 'CMakeLists.txt' | sort | head -n 1)"
+          else
+            SRC_CMAKE="$(find . -maxdepth 4 -not -path '*/.*' -not -path './_unpacked/*' -name 'CMakeLists.txt' | sort | head -n 1)"
+          fi
+
+          if [ -z "$SRC_CMAKE" ] || [ ! -f "$SRC_CMAKE" ]; then
+            echo "CMakeLists.txt not found"
+            exit 1
+          fi
+
+          SRC_DIR="$(dirname "$SRC_CMAKE")"
+          echo "Resolved source directory: $SRC_DIR"
+          echo "src_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build and run host self-test (ek_preview)
+        run: |
+          cmake -S "${{ steps.paths.outputs.src_dir }}" \
+                -B build-host \
+                -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --target ek_preview -j"$(nproc)"
+          ./build-host/ek_preview
+
+      - name: Configure Android NDK build (arm64-v8a)
+        run: |
+          cmake -S "${{ steps.paths.outputs.src_dir }}" \
+                -B build-android \
+                -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="${{ steps.paths.outputs.ndk }}/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-21 \
+                -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build libPUBGM_menu.so
+        run: cmake --build build-android --target eagleknife_menu -j"$(nproc)"
+
+      - name: Collect built .so artifact
+        run: |
+          mkdir -p dist/arm64-v8a
+          cp -v build-android/libPUBGM_menu.so dist/arm64-v8a/
+          ls -lh dist/arm64-v8a/libPUBGM_menu.so
+
+      - name: Upload libPUBGM_menu.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: eagleknife-arm64-v8a
+          path: dist/arm64-v8a/libPUBGM_menu.so
+          if-no-files-found: error
